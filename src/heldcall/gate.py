@@ -47,7 +47,7 @@ class Gate:
         self._clock = clock
         self._code_length = code_length
         self._tools: dict[str, _ToolSpec] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def store(self) -> Store:
@@ -117,6 +117,16 @@ class Gate:
             raise UnknownCode(f"Unknown code: {code}")
         return call
 
+    def _conflict(self, call: HeldCall) -> Resolution:
+        current = self._store.get(call.code)
+        status = current.status if current is not None else call.status
+        return Resolution(
+            status=status,
+            code=call.code,
+            reason=f"already {status.value}",
+            _ok=False,
+        )
+
     def call(
         self,
         name: str,
@@ -162,7 +172,20 @@ class Gate:
                     undoable=True,
                     meta=call_meta,
                 )
-                self._store.put(record)
+                try:
+                    self._store.put(record)
+                except (TypeError, ValueError) as exc:
+                    reason = f"result not stored: {type(exc).__name__}: {exc}"
+                    record = replace(record, result=None, undoable=False, reason=reason)
+                    try:
+                        self._store.put(record)
+                    except (TypeError, ValueError) as exc2:
+                        logger.warning(
+                            "Failed to store executed call for tool %s: %s",
+                            name,
+                            exc2,
+                        )
+                        return Outcome(held=False, result=result, call=None)
             return Outcome(held=False, result=result, call=record)
 
         fp = (
@@ -214,7 +237,8 @@ class Gate:
                     reason="expired",
                     decided_at=decided_at,
                 )
-                self._store.put(expired_call)
+                if not self._store.transition(expired_call, call.status):
+                    return self._conflict(call)
                 return Resolution(
                     status=Status.EXPIRED,
                     code=call.code,
@@ -237,7 +261,8 @@ class Gate:
                         reason=reason,
                         decided_at=decided_at,
                     )
-                    self._store.put(stale_call)
+                    if not self._store.transition(stale_call, call.status):
+                        return self._conflict(call)
                     return Resolution(
                         status=Status.STALE,
                         code=call.code,
@@ -252,7 +277,8 @@ class Gate:
                         reason=reason,
                         decided_at=decided_at,
                     )
-                    self._store.put(stale_call)
+                    if not self._store.transition(stale_call, call.status):
+                        return self._conflict(call)
                     return Resolution(
                         status=Status.STALE,
                         code=call.code,
@@ -260,18 +286,26 @@ class Gate:
                         _ok=False,
                     )
 
+            executing_call = replace(
+                call,
+                status=Status.EXECUTING,
+                decided_at=decided_at,
+            )
+            if not self._store.transition(executing_call, call.status):
+                return self._conflict(call)
+
             try:
                 result = spec.fn(**call.args)
             except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 failed_call = replace(
-                    call,
+                    executing_call,
                     status=Status.FAILED,
                     reason=reason,
-                    decided_at=decided_at,
                     executed_at=self._clock(),
                 )
-                self._store.put(failed_call)
+                if not self._store.transition(failed_call, Status.EXECUTING):
+                    return self._conflict(call)
                 return Resolution(
                     status=Status.FAILED,
                     code=call.code,
@@ -280,18 +314,31 @@ class Gate:
                 )
 
             executed_call = replace(
-                call,
+                executing_call,
                 status=Status.EXECUTED,
                 result=result,
-                decided_at=decided_at,
                 executed_at=self._clock(),
                 undoable=spec.undo is not None,
             )
-            self._store.put(executed_call)
+            stored_reason: str | None = None
+            try:
+                saved = self._store.transition(executed_call, Status.EXECUTING)
+            except (TypeError, ValueError) as exc:
+                stored_reason = f"result not stored: {type(exc).__name__}: {exc}"
+                fallback_call = replace(
+                    executed_call,
+                    result=None,
+                    undoable=False,
+                    reason=stored_reason,
+                )
+                saved = self._store.transition(fallback_call, Status.EXECUTING)
+            if not saved:
+                return self._conflict(call)
             return Resolution(
                 status=Status.EXECUTED,
                 code=call.code,
                 result=result,
+                reason=stored_reason,
                 _ok=True,
             )
 
@@ -315,7 +362,8 @@ class Gate:
                     reason="expired",
                     decided_at=now,
                 )
-                self._store.put(expired_call)
+                if not self._store.transition(expired_call, call.status):
+                    return self._conflict(call)
                 return Resolution(
                     status=Status.EXPIRED,
                     code=call.code,
@@ -330,7 +378,8 @@ class Gate:
                 reason=stored_reason,
                 decided_at=now,
             )
-            self._store.put(denied_call)
+            if not self._store.transition(denied_call, call.status):
+                return self._conflict(call)
             return Resolution(
                 status=Status.DENIED,
                 code=call.code,
@@ -358,7 +407,8 @@ class Gate:
                     reason="expired",
                     decided_at=now,
                 )
-                self._store.put(expired_call)
+                if not self._store.transition(expired_call, Status.PENDING):
+                    return self._conflict(call)
                 return Resolution(
                     status=Status.EXPIRED,
                     code=call.code,
@@ -371,7 +421,8 @@ class Gate:
                 status=Status.APPROVED,
                 decided_at=now,
             )
-            self._store.put(approved_call)
+            if not self._store.transition(approved_call, Status.PENDING):
+                return self._conflict(call)
             return Resolution(
                 status=Status.APPROVED,
                 code=call.code,
@@ -381,7 +432,20 @@ class Gate:
     def run_approved(self, *, force: bool = False) -> list[Resolution]:
         """Execute every APPROVED call in the store using the same checks as ``approve``."""
         approved_calls = self._store.list(status=Status.APPROVED)
-        return [self.approve(call.code, force=force) for call in approved_calls]
+        results: list[Resolution] = []
+        for call in approved_calls:
+            try:
+                results.append(self.approve(call.code, force=force))
+            except UnknownTool as exc:
+                results.append(
+                    Resolution(
+                        status=Status.APPROVED,
+                        code=call.code,
+                        reason=str(exc),
+                        _ok=False,
+                    )
+                )
+        return results
 
     def expire(self) -> list[str]:
         """Mark all expired PENDING and APPROVED calls as EXPIRED and return their codes."""
@@ -394,15 +458,14 @@ class Gate:
             for call in candidates:
                 if call.is_expired(now):
                     decided_at = call.decided_at if call.decided_at is not None else now
-                    self._store.put(
-                        replace(
-                            call,
-                            status=Status.EXPIRED,
-                            reason="expired",
-                            decided_at=decided_at,
-                        )
+                    expired_call = replace(
+                        call,
+                        status=Status.EXPIRED,
+                        reason="expired",
+                        decided_at=decided_at,
                     )
-                    expired_codes.append(call.code)
+                    if self._store.transition(expired_call, call.status):
+                        expired_codes.append(call.code)
         return expired_codes
 
     def pending(self) -> list[HeldCall]:
@@ -437,9 +500,14 @@ class Gate:
                     _ok=False,
                 )
 
+            undoing_call = replace(call, status=Status.UNDOING)
+            if not self._store.transition(undoing_call, Status.EXECUTED):
+                return self._conflict(call)
+
             try:
                 spec.undo(dict(call.args), call.result)
             except Exception as exc:
+                self._store.transition(call, Status.UNDOING)
                 reason = f"{type(exc).__name__}: {exc}"
                 return Resolution(
                     status=Status.EXECUTED,
@@ -453,7 +521,8 @@ class Gate:
                 status=Status.UNDONE,
                 undone_at=self._clock(),
             )
-            self._store.put(undone_call)
+            if not self._store.transition(undone_call, Status.UNDOING):
+                return self._conflict(call)
             return Resolution(
                 status=Status.UNDONE,
                 code=call.code,
