@@ -15,8 +15,10 @@ class Status(str, Enum):
     DENIED = "denied"
     EXPIRED = "expired"
     STALE = "stale"
+    EXECUTING = "executing"
     EXECUTED = "executed"
     FAILED = "failed"
+    UNDOING = "undoing"
     UNDONE = "undone"
 
 

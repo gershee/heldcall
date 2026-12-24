@@ -67,4 +67,6 @@ def test_resolution_ok_property() -> None:
     assert Resolution(status=Status.STALE, code="abcde").ok is False
     assert Resolution(status=Status.EXPIRED, code="abcde").ok is False
     assert Resolution(status=Status.FAILED, code="abcde").ok is False
+    assert Resolution(status=Status.EXECUTING, code="abcde").ok is False
+    assert Resolution(status=Status.UNDOING, code="abcde").ok is False
     assert Resolution(status=Status.EXECUTED, code="abcde", _ok=False).ok is False

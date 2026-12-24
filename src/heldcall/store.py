@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -26,6 +27,14 @@ class Store(Protocol):
     def list(self, status: Status | None = None) -> list[HeldCall]: ...
 
     def exists(self, code: str) -> bool: ...
+
+    def transition(self, call: HeldCall, expected: Status) -> bool:
+        """Replace the stored record with ``call`` only if its status is still ``expected``.
+
+        Return whether it was replaced. The check and the write must be one atomic
+        step for every process using the store: this is what stops a second run.
+        """
+        ...
 
 
 class MemoryStore:
@@ -55,6 +64,14 @@ class MemoryStore:
         with self._lock:
             return code in self._items
 
+    def transition(self, call: HeldCall, expected: Status) -> bool:
+        with self._lock:
+            current = self._items.get(call.code)
+            if current is None or current.status != expected:
+                return False
+            self._items[call.code] = call
+            return True
+
 
 class JsonDirStore:
     """File-per-code JSON directory store with atomic writes."""
@@ -69,36 +86,64 @@ class JsonDirStore:
             return None
         return self._dir / f"{code}.json"
 
-    def put(self, call: HeldCall) -> None:
-        target = self._path_for(call.code)
-        if target is None:
-            raise ValueError(f"Invalid code for file store: {call.code!r}")
-        payload = json.dumps(call.to_dict(), indent=2, sort_keys=True)
-        with self._lock:
-            self._dir.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{call.code}.",
-                suffix=".tmp",
-                dir=self._dir,
-                text=True,
-            )
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, target)
-            except BaseException:
-                with suppress(OSError):
-                    os.unlink(tmp_name)
-                raise
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._dir / ".lock"
+        with open(lock_path, "a+b") as handle:
+            if sys.platform == "win32":  # pragma: no cover
+                import msvcrt
 
-    def get(self, code: str) -> HeldCall | None:
-        target = self._path_for(code)
-        if target is None:
-            return None
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def _write_atomic(self, target: Path, code: str, payload: str) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{code}.",
+            suffix=".tmp",
+            dir=self._dir,
+            text=True,
+        )
         try:
-            raw = target.read_text(encoding="utf-8")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+        self._sync_dir()
+
+    def _sync_dir(self) -> None:
+        """Flush the rename too, so a claim is not lost if the machine goes down."""
+        if sys.platform == "win32":  # pragma: no cover
+            return
+        with suppress(OSError):
+            fd = os.open(self._dir, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def _read_file(self, path: Path) -> HeldCall | None:
+        try:
+            raw = path.read_text(encoding="utf-8")
             data = json.loads(raw)
             if not isinstance(data, dict):
                 raise TypeError("Expected JSON object")
@@ -106,8 +151,34 @@ class JsonDirStore:
         except FileNotFoundError:
             return None
         except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-            logger.warning("Skipping unreadable or corrupt file %s: %s", target, exc)
+            logger.warning("Skipping unreadable or corrupt file %s: %s", path, exc)
             return None
+
+    def put(self, call: HeldCall) -> None:
+        target = self._path_for(call.code)
+        if target is None:
+            raise ValueError(f"Invalid code for file store: {call.code!r}")
+        payload = json.dumps(call.to_dict(), indent=2, sort_keys=True)
+        with self._lock, self._file_lock():
+            self._write_atomic(target, call.code, payload)
+
+    def transition(self, call: HeldCall, expected: Status) -> bool:
+        target = self._path_for(call.code)
+        if target is None:
+            return False
+        payload = json.dumps(call.to_dict(), indent=2, sort_keys=True)
+        with self._lock, self._file_lock():
+            current = self._read_file(target)
+            if current is None or current.status != expected:
+                return False
+            self._write_atomic(target, call.code, payload)
+            return True
+
+    def get(self, code: str) -> HeldCall | None:
+        target = self._path_for(code)
+        if target is None:
+            return None
+        return self._read_file(target)
 
     def list(self, status: Status | None = None) -> list[HeldCall]:
         results: list[HeldCall] = []
@@ -116,14 +187,8 @@ class JsonDirStore:
         for entry in sorted(self._dir.glob("*.json")):
             if entry.name.startswith("."):
                 continue
-            try:
-                raw = entry.read_text(encoding="utf-8")
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    raise TypeError("Expected JSON object")
-                call = HeldCall.from_dict(data)
-            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                logger.warning("Skipping unreadable or corrupt file %s: %s", entry, exc)
+            call = self._read_file(entry)
+            if call is None:
                 continue
             if status is None or call.status == status:
                 results.append(call)
@@ -206,6 +271,29 @@ class SqliteStore:
                 (call.code, call.status.value, call.created_at, payload),
             )
 
+    def _decode(self, raw: object, code: str) -> HeldCall | None:
+        try:
+            data = json.loads(str(raw))
+            if not isinstance(data, dict):
+                raise TypeError("Expected JSON object")
+            return HeldCall.from_dict(data)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            logger.warning("Skipping corrupt row %s in %s: %s", code, self._path, exc)
+            return None
+
+    def transition(self, call: HeldCall, expected: Status) -> bool:
+        payload = json.dumps(call.to_dict(), sort_keys=True)
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE held_calls
+                SET status = ?, created_at = ?, data = ?
+                WHERE code = ? AND status = ?
+                """,
+                (call.status.value, call.created_at, payload, call.code, expected.value),
+            )
+        return cursor.rowcount == 1
+
     def get(self, code: str) -> HeldCall | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -214,25 +302,29 @@ class SqliteStore:
             ).fetchone()
         if row is None:
             return None
-        data = json.loads(str(row[0]))
-        return HeldCall.from_dict(data)
+        return self._decode(row[0], code)
 
     def list(self, status: Status | None = None) -> list[HeldCall]:
         with self._lock, self._connect() as conn:
             if status is None:
                 rows = conn.execute(
-                    "SELECT data FROM held_calls ORDER BY created_at ASC, code ASC"
+                    "SELECT code, data FROM held_calls ORDER BY created_at ASC, code ASC"
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
-                    SELECT data FROM held_calls
+                    SELECT code, data FROM held_calls
                     WHERE status = ?
                     ORDER BY created_at ASC, code ASC
                     """,
                     (status.value,),
                 ).fetchall()
-        return [HeldCall.from_dict(json.loads(str(row[0]))) for row in rows]
+        results: list[HeldCall] = []
+        for row_code, raw_data in rows:
+            call = self._decode(raw_data, str(row_code))
+            if call is not None:
+                results.append(call)
+        return results
 
     def exists(self, code: str) -> bool:
         with self._lock, self._connect() as conn:

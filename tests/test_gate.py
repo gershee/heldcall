@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import datetime
+import logging
+import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -427,3 +431,286 @@ def test_cross_process_mark_approved_and_run_approved(
     assert results[0].result == "deployed:staging"
     assert executed == ["staging"]
     assert agent_gate.run_approved() == []
+
+
+@pytest.mark.parametrize("store_kind", ["jsondir", "sqlite"])
+def test_non_json_result_held_call_runs_once(store_kind: str, tmp_path: Path) -> None:
+    store: JsonDirStore | SqliteStore = (
+        JsonDirStore(tmp_path / "s") if store_kind == "jsondir" else SqliteStore(tmp_path / "s.db")
+    )
+    gate = Gate(store=store)
+    runs = 0
+    returned = datetime.datetime(2026, 1, 2, 3, 4, 5)
+
+    def pay() -> datetime.datetime:
+        nonlocal runs
+        runs += 1
+        return returned
+
+    gate.register("pay", pay, hold=True, undo=lambda _a, _r: None)
+    out = gate.call("pay")
+    assert out.call is not None
+    code = out.call.code
+    assert gate.mark_approved(code).ok is True
+
+    first = gate.run_approved()
+    assert len(first) == 1
+    assert first[0].ok is True
+    assert first[0].status == Status.EXECUTED
+    assert first[0].result == returned
+    assert first[0].reason is not None
+    assert first[0].reason.startswith("result not stored: TypeError:")
+
+    stored = store.get(code)
+    assert stored is not None
+    assert stored.status == Status.EXECUTED
+    assert stored.result is None
+    assert stored.undoable is False
+    assert stored.reason == first[0].reason
+
+    assert gate.run_approved() == []
+    assert gate.run_approved() == []
+    assert runs == 1
+
+    undone = gate.undo(code)
+    assert undone.ok is False
+
+
+@pytest.mark.parametrize("store_kind", ["jsondir", "sqlite"])
+def test_non_json_non_held_undoable_call(
+    store_kind: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store: JsonDirStore | SqliteStore = (
+        JsonDirStore(tmp_path / "s") if store_kind == "jsondir" else SqliteStore(tmp_path / "s.db")
+    )
+    gate = Gate(store=store)
+    runs = 0
+    returned = datetime.datetime(2026, 1, 2, 3, 4, 5)
+
+    def act(when: object = None) -> datetime.datetime:
+        nonlocal runs
+        runs += 1
+        return returned
+
+    gate.register("act", act, hold=False, undo=lambda _a, _r: None)
+
+    outcome = gate.call("act")
+    assert runs == 1
+    assert outcome.held is False
+    assert outcome.result == returned
+    assert outcome.call is not None
+    assert outcome.call.status == Status.EXECUTED
+    assert outcome.call.result is None
+    assert outcome.call.undoable is False
+    assert outcome.call.reason is not None
+    assert outcome.call.reason.startswith("result not stored: TypeError:")
+
+    with caplog.at_level(logging.WARNING, logger="heldcall.gate"):
+        outcome2 = gate.call("act", {"when": returned})
+    assert runs == 2
+    assert outcome2.held is False
+    assert outcome2.result == returned
+    assert outcome2.call is None
+    assert any("Failed to store executed call" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("store_kind", ["jsondir", "sqlite"])
+def test_cli_mark_approved_racing_executor(store_kind: str, tmp_path: Path) -> None:
+    def make_store() -> JsonDirStore | SqliteStore:
+        if store_kind == "jsondir":
+            return JsonDirStore(tmp_path / "shared_dir")
+        return SqliteStore(tmp_path / "shared.db")
+
+    runs = 0
+    agent = Gate(store=make_store())
+
+    def pay() -> str:
+        nonlocal runs
+        runs += 1
+        return "paid"
+
+    agent.register("pay", pay, hold=True)
+    out = agent.call("pay")
+    assert out.call is not None
+    code = out.call.code
+
+    class RacingStore:
+        def __init__(self, inner: JsonDirStore | SqliteStore) -> None:
+            self._inner = inner
+
+        def put(self, call: HeldCall) -> None:
+            self._inner.put(call)
+
+        def get(self, c: str) -> HeldCall | None:
+            return self._inner.get(c)
+
+        def list(self, status: Status | None = None) -> list[HeldCall]:
+            return self._inner.list(status=status)
+
+        def exists(self, c: str) -> bool:
+            return self._inner.exists(c)
+
+        def transition(self, call: HeldCall, expected: Status) -> bool:
+            agent.approve(code)
+            return self._inner.transition(call, expected)
+
+    cli = Gate(store=RacingStore(make_store()))
+    res = cli.mark_approved(code)
+    assert res.ok is False
+    assert res.status == Status.EXECUTED
+    assert res.reason == "already executed"
+
+    assert agent.run_approved() == []
+    assert runs == 1
+
+
+def test_corrupt_sqlite_row_does_not_block_run_approved(tmp_path: Path) -> None:
+    db_path = tmp_path / "s.db"
+    gate = Gate(store=SqliteStore(db_path))
+    runs = 0
+
+    def pay() -> str:
+        nonlocal runs
+        runs += 1
+        return "paid"
+
+    gate.register("pay", pay, hold=True)
+    bad = gate.call("pay").call
+    good = gate.call("pay").call
+    assert bad is not None and good is not None
+    assert gate.mark_approved(bad.code).ok is True
+    assert gate.mark_approved(good.code).ok is True
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE held_calls SET data = '{bad' WHERE code = ?", (bad.code,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    results = gate.run_approved()
+    assert len(results) == 1
+    assert results[0].ok is True
+    assert results[0].code == good.code
+    assert results[0].status == Status.EXECUTED
+    assert runs == 1
+
+
+def test_run_approved_unknown_tool_does_not_block_others() -> None:
+    gate = Gate()
+    runs = 0
+
+    def pay() -> str:
+        nonlocal runs
+        runs += 1
+        return "paid"
+
+    gate.register("old", lambda: "old", hold=True)
+    gate.register("pay", pay, hold=True)
+    c_old = gate.call("old").call
+    c_pay = gate.call("pay").call
+    assert c_old is not None and c_pay is not None
+    assert gate.mark_approved(c_old.code).ok is True
+    assert gate.mark_approved(c_pay.code).ok is True
+
+    del gate._tools["old"]
+
+    with pytest.raises(UnknownTool, match="old"):
+        gate.approve(c_old.code)
+    stored_old = gate.store.get(c_old.code)
+    assert stored_old is not None and stored_old.status == Status.APPROVED
+
+    results = gate.run_approved()
+    by_code = {r.code: r for r in results}
+    old_res = by_code[c_old.code]
+    assert old_res.ok is False
+    assert old_res.status == Status.APPROVED
+    assert old_res.reason is not None
+    assert "old" in old_res.reason
+
+    assert by_code[c_pay.code].ok is True
+    assert by_code[c_pay.code].status == Status.EXECUTED
+    assert runs == 1
+
+
+def test_reentrant_tool_does_not_deadlock() -> None:
+    gate = Gate()
+    gate.register("inner", lambda: 1, hold=True)
+    gate.register("outer", lambda: gate.call("inner").message, hold=True)
+    out = gate.call("outer")
+    assert out.call is not None
+
+    results: list[bool] = []
+
+    def run() -> None:
+        results.append(gate.approve(out.call.code if out.call is not None else "").ok)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
+    assert results == [True]
+    assert len(gate.pending()) == 1
+
+
+def test_expire_only_reports_changed_codes() -> None:
+    clock = FakeClock()
+    inner = MemoryStore()
+
+    class RejectOneStore:
+        def __init__(self, skip_code: str) -> None:
+            self.skip_code = skip_code
+
+        def put(self, call: HeldCall) -> None:
+            inner.put(call)
+
+        def get(self, code: str) -> HeldCall | None:
+            return inner.get(code)
+
+        def list(self, status: Status | None = None) -> list[HeldCall]:
+            return inner.list(status=status)
+
+        def exists(self, code: str) -> bool:
+            return inner.exists(code)
+
+        def transition(self, call: HeldCall, expected: Status) -> bool:
+            if call.code == self.skip_code:
+                return False
+            return inner.transition(call, expected)
+
+    setup_gate = Gate(store=inner, ttl=10.0, clock=clock)
+    setup_gate.register("t", lambda: "ok", hold=True)
+    c1 = setup_gate.call("t").call
+    c2 = setup_gate.call("t").call
+    assert c1 is not None and c2 is not None
+
+    gate = Gate(store=RejectOneStore(c1.code), ttl=10.0, clock=clock)
+    clock.advance(11.0)
+
+    assert gate.expire() == [c2.code]
+
+
+def test_stuck_executing_call_cannot_be_reexecuted() -> None:
+    gate = Gate()
+    runs = 0
+
+    def pay() -> str:
+        nonlocal runs
+        runs += 1
+        return "paid"
+
+    gate.register("pay", pay, hold=True)
+    out = gate.call("pay")
+    assert out.call is not None
+    code = out.call.code
+    gate.store.put(replace(out.call, status=Status.EXECUTING))
+
+    for res in (gate.approve(code), gate.deny(code), gate.mark_approved(code)):
+        assert res.ok is False
+        assert res.status == Status.EXECUTING
+        assert res.reason == "already executing"
+
+    assert gate.run_approved() == []
+    assert runs == 0

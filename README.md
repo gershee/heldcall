@@ -7,24 +7,18 @@ LLM agents are increasingly wired to tools that delete files, issue payments, de
 - **Zero runtime dependencies** — Python 3.10+ standard library only, fully typed (`py.typed`, `mypy --strict`).
 - **Selective gating** — hold all calls to a tool or only calls matching a predicate (e.g., `amount > 100`).
 - **Stale-world protection** — capture a SHA-256 fingerprint of relevant state at hold time and automatically reject as `STALE` if the world changed before approval.
-- **Expiry & single execution** — TTL expiration, plus lock-guarded state transitions so an approved call executes at most once per `Gate` instance (see non-goals for multi-executor setups).
+- **Expiry & single execution** — held calls expire after a TTL, and an approved call runs at most once, even with several processes on the same store.
 - **Cross-process approvals** — share a SQLite or JSON-directory store between your agent process and the `heldcall` CLI.
 - **Undo ledger** — reverse executed undoable calls (including non-held undoable calls) once via `undo(code)` or `undo_last()`.
 - **Framework-agnostic adapters** — plain-dict helpers for OpenAI-compatible and Anthropic tool-call loops with no SDK imports.
 
 ## Installation
 
-Once published to PyPI:
-
-```bash
-pip install heldcall
-```
-
-For now, install directly from GitHub:
-
 ```bash
 pip install git+https://github.com/gershee/heldcall
 ```
+
+Upgrading from 0.1.0? Read the [changelog](CHANGELOG.md) first: 0.1.0 could leave a call marked `approved` after it had already run.
 
 ## Quickstart
 
@@ -134,11 +128,13 @@ At hold time, `heldcall` hashes the returned value (bytes directly; other values
 
 ## Stores
 
-All stores implement the `Store` protocol (`put`, `get`, `list`, `exists`):
+All stores implement the `Store` protocol (`put`, `get`, `list`, `exists`, `transition`):
 
 - `MemoryStore()` — thread-safe in-memory dict (single-process / tests).
 - `JsonDirStore(path)` — one JSON file per code, written atomically (`tempfile` + `fsync` + `os.replace`); corrupt or unreadable files are logged and skipped in `list()`.
-- `SqliteStore(path)` — thread-safe SQLite table (`held_calls`), supporting both file paths and `":memory:"`.
+- `SqliteStore(path)` — thread-safe SQLite table (`held_calls`), supporting both file paths and `":memory:"`; corrupt rows are logged and skipped in `get()` and `list()`.
+
+To write your own store, `transition(call, expected)` is the method to get right. It must replace the record only if the stored status is still `expected`, return whether it did, and do both in one atomic step for every process using the store. In SQL that is a single `UPDATE ... WHERE code = ? AND status = ?`.
 
 ## Notifiers
 
@@ -167,6 +163,7 @@ Tools registered with `undo=lambda args, result: ...` are tracked in the store a
 - `gate.ledger()` returns all `EXECUTED` and `UNDONE` undoable calls, newest first.
 - `gate.undo(code)` runs the undo handler once and marks the call `UNDONE`. If the undo handler raises, the call stays `EXECUTED` and `Resolution.ok` is `False` with the error reason.
 - `gate.undo_last()` reverses the most recent `EXECUTED` undoable call (or returns `None` if none remain).
+- With the SQLite and JSON stores, a result that can't be saved as JSON is dropped: the call is recorded as executed, but you can't undo it.
 
 ## Design notes / non-goals
 
@@ -174,8 +171,11 @@ Tools registered with `undo=lambda args, result: ...` are tracked in the store a
 - **Not authentication or access control**: whoever has write access to the store can mark calls approved or denied. Protect store file permissions and webhook/CLI channels appropriately.
 - **Short codes are identifiers, not secrets**: 5-character codes (`abcdefghjkmnpqrstuvwxyz23456789`) are designed to be easy for humans to read and type, not cryptographically unguessable bearer tokens.
 - **Best-effort undo**: `undo` is only as reliable as the compensating function you provide; some side effects (like sent emails) cannot be truly reversed.
-- **One executor process**: the at-most-once guarantee comes from an in-process lock. Many processes may *approve or deny* through a shared store, but run `approve()` / `run_approved()` from a single agent process. Two executors polling the same store could both run an approved call. Approvals also run the tool while that lock is held, so they execute one at a time.
-- **Exception semantics**: direct non-held tool calls propagate exceptions to your tool loop; approved executions catch exceptions and record `Status.FAILED` with `"ExcType: msg"` so approval callers always receive a `Resolution`.
+- **At most once, not exactly once**: a call is marked `executing` in the store before the tool runs, and only one process can do that. If the process dies during the run, or the result can't be written (a full disk, say), the call stays `executing` and is never retried. heldcall can't know whether the tool finished, so someone has to check. `heldcall --store ... list --all` shows these calls. An interrupted undo stays `undoing` in the same way.
+- **Local disks only for `JsonDirStore`**: it relies on OS file locks, which network shares don't always honour.
+- **One at a time**: a `Gate` runs approved calls one after another, so a slow tool holds up the next one.
+- **TTLs follow the system clock**: setting the clock back gives a held call more time.
+- **Exception semantics**: direct non-held tool calls propagate exceptions to your tool loop; `approve()` catches them and returns a `Resolution` with `Status.FAILED` and `"ExcType: msg"`. `approve()` itself raises only when the tool did not run: an unknown code, an unregistered tool, or a store it can't read or write. `KeyboardInterrupt` and `SystemExit` are never caught, and leave the call `executing`.
 
 ## Development
 
