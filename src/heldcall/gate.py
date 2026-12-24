@@ -20,6 +20,13 @@ logger = logging.getLogger(__name__)
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+def _describe(exc: BaseException) -> str:
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except Exception:
+        return type(exc).__name__
+
+
 @dataclass(frozen=True)
 class _ToolSpec:
     name: str
@@ -41,6 +48,11 @@ class Gate:
         clock: Callable[[], float] = time.time,
         code_length: int = 5,
     ) -> None:
+        if store is not None and not callable(getattr(store, "transition", None)):
+            raise TypeError(
+                f"{type(store).__name__} has no transition(call, expected) method. "
+                "Custom stores need one since heldcall 0.2.0; see CHANGELOG.md."
+            )
         self._store: Store = store if store is not None else MemoryStore()
         self._notifier = notifier
         self._ttl = ttl
@@ -117,6 +129,19 @@ class Gate:
             raise UnknownCode(f"Unknown code: {code}")
         return call
 
+    def _save_outcome(self, call: HeldCall, expected: Status) -> tuple[bool, str | None]:
+        """Record what a handler did, returning ``(saved, error)`` instead of raising.
+
+        The side effect has already happened, so the caller must hear about it
+        even when the store cannot be written (a full disk, a locked database).
+        """
+        try:
+            return self._store.transition(call, expected), None
+        except Exception as exc:
+            error = _describe(exc)
+            logger.error("Could not record %s for code %s: %s", call.status.value, call.code, error)
+            return False, error
+
     def _conflict(self, call: HeldCall) -> Resolution:
         current = self._store.get(call.code)
         status = current.status if current is not None else call.status
@@ -157,7 +182,11 @@ class Gate:
                 return Outcome(held=False, result=result, call=None)
             with self._lock:
                 now = self._clock()
-                code = new_code(length=self._code_length, exists=self._store.exists)
+                try:
+                    code = new_code(length=self._code_length, exists=self._store.exists)
+                except Exception as exc:
+                    logger.warning("Failed to store executed call for tool %s: %s", name, exc)
+                    return Outcome(held=False, result=result, call=None)
                 record = HeldCall(
                     code=code,
                     tool=name,
@@ -174,12 +203,12 @@ class Gate:
                 )
                 try:
                     self._store.put(record)
-                except (TypeError, ValueError) as exc:
-                    reason = f"result not stored: {type(exc).__name__}: {exc}"
+                except Exception as exc:
+                    reason = f"result not stored: {_describe(exc)}"
                     record = replace(record, result=None, undoable=False, reason=reason)
                     try:
                         self._store.put(record)
-                    except (TypeError, ValueError) as exc2:
+                    except Exception as exc2:
                         logger.warning(
                             "Failed to store executed call for tool %s: %s",
                             name,
@@ -297,14 +326,17 @@ class Gate:
             try:
                 result = spec.fn(**call.args)
             except Exception as exc:
-                reason = f"{type(exc).__name__}: {exc}"
+                reason = _describe(exc)
                 failed_call = replace(
                     executing_call,
                     status=Status.FAILED,
                     reason=reason,
                     executed_at=self._clock(),
                 )
-                if not self._store.transition(failed_call, Status.EXECUTING):
+                saved, error = self._save_outcome(failed_call, Status.EXECUTING)
+                if error is not None:
+                    reason = f"{reason} (not saved, the store still says executing: {error})"
+                elif not saved:
                     return self._conflict(call)
                 return Resolution(
                     status=Status.FAILED,
@@ -321,18 +353,19 @@ class Gate:
                 undoable=spec.undo is not None,
             )
             stored_reason: str | None = None
-            try:
-                saved = self._store.transition(executed_call, Status.EXECUTING)
-            except (TypeError, ValueError) as exc:
-                stored_reason = f"result not stored: {type(exc).__name__}: {exc}"
+            saved, error = self._save_outcome(executed_call, Status.EXECUTING)
+            if error is not None:
+                stored_reason = f"result not stored: {error}"
                 fallback_call = replace(
                     executed_call,
                     result=None,
                     undoable=False,
                     reason=stored_reason,
                 )
-                saved = self._store.transition(fallback_call, Status.EXECUTING)
-            if not saved:
+                saved, error = self._save_outcome(fallback_call, Status.EXECUTING)
+                if error is not None:
+                    stored_reason = f"ran, but the store still says executing: {error}"
+            if not saved and error is None:
                 return self._conflict(call)
             return Resolution(
                 status=Status.EXECUTED,
@@ -430,7 +463,11 @@ class Gate:
             )
 
     def run_approved(self, *, force: bool = False) -> list[Resolution]:
-        """Execute every APPROVED call in the store using the same checks as ``approve``."""
+        """Execute every APPROVED call in the store using the same checks as ``approve``.
+
+        One call that cannot be processed does not stop the others: it comes back
+        as a ``Resolution`` with ``ok=False`` and the error as its reason.
+        """
         approved_calls = self._store.list(status=Status.APPROVED)
         results: list[Resolution] = []
         for call in approved_calls:
@@ -442,6 +479,15 @@ class Gate:
                         status=Status.APPROVED,
                         code=call.code,
                         reason=str(exc),
+                        _ok=False,
+                    )
+                )
+            except Exception as exc:
+                results.append(
+                    Resolution(
+                        status=call.status,
+                        code=call.code,
+                        reason=_describe(exc),
                         _ok=False,
                     )
                 )
@@ -507,8 +553,10 @@ class Gate:
             try:
                 spec.undo(dict(call.args), call.result)
             except Exception as exc:
-                self._store.transition(call, Status.UNDOING)
-                reason = f"{type(exc).__name__}: {exc}"
+                reason = _describe(exc)
+                _, error = self._save_outcome(call, Status.UNDOING)
+                if error is not None:
+                    reason = f"{reason} (not saved, the store still says undoing: {error})"
                 return Resolution(
                     status=Status.EXECUTED,
                     code=call.code,
@@ -521,11 +569,13 @@ class Gate:
                 status=Status.UNDONE,
                 undone_at=self._clock(),
             )
-            if not self._store.transition(undone_call, Status.UNDOING):
+            saved, error = self._save_outcome(undone_call, Status.UNDOING)
+            if not saved and error is None:
                 return self._conflict(call)
             return Resolution(
                 status=Status.UNDONE,
                 code=call.code,
+                reason=f"undone, but the store still says undoing: {error}" if error else None,
                 _ok=True,
             )
 

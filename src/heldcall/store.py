@@ -28,7 +28,13 @@ class Store(Protocol):
 
     def exists(self, code: str) -> bool: ...
 
-    def transition(self, call: HeldCall, expected: Status) -> bool: ...
+    def transition(self, call: HeldCall, expected: Status) -> bool:
+        """Replace the stored record with ``call`` only if its status is still ``expected``.
+
+        Return whether it was replaced. The check and the write must be one atomic
+        step for every process using the store: this is what stops a second run.
+        """
+        ...
 
 
 class MemoryStore:
@@ -122,6 +128,18 @@ class JsonDirStore:
             with suppress(OSError):
                 os.unlink(tmp_name)
             raise
+        self._sync_dir()
+
+    def _sync_dir(self) -> None:
+        """Flush the rename too, so a claim is not lost if the machine goes down."""
+        if sys.platform == "win32":  # pragma: no cover
+            return
+        with suppress(OSError):
+            fd = os.open(self._dir, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
     def _read_file(self, path: Path) -> HeldCall | None:
         try:
