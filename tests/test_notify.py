@@ -34,8 +34,8 @@ def test_stdout_notifier_default_stream(capsys: pytest.CaptureFixture[str]) -> N
     out = capsys.readouterr().out
     assert "k7m2p" in out
     assert "delete_file" in out
-    assert "heldcall approve k7m2p" in out
-    assert "heldcall deny k7m2p" in out
+    assert "heldcall --store PATH approve k7m2p" in out
+    assert "heldcall --store PATH deny k7m2p" in out
 
 
 def test_stdout_notifier_truncates_args_and_handles_no_expiry() -> None:

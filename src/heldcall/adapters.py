@@ -4,7 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from heldcall.gate import Gate
+from heldcall.gate import Gate, _describe
 from heldcall.models import Outcome
 
 
@@ -45,7 +45,7 @@ def run_openai_tool_calls(
         if isinstance(raw_args, str):
             try:
                 parsed = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 messages.append(
                     {
                         "role": "tool",
@@ -83,7 +83,7 @@ def run_openai_tool_calls(
                 {
                     "role": "tool",
                     "tool_call_id": tool_call_id,
-                    "content": f"Error: {type(exc).__name__}: {exc}",
+                    "content": f"Error: {_describe(exc)}",
                 }
             )
             continue
@@ -127,7 +127,7 @@ def run_anthropic_tool_uses(
                 {
                     "type": "tool_result",
                     "tool_use_id": tool_use_id,
-                    "content": f"Error: {type(exc).__name__}: {exc}",
+                    "content": f"Error: {_describe(exc)}",
                     "is_error": True,
                 }
             )

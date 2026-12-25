@@ -51,7 +51,8 @@ class StdoutNotifier:
             f"  args:    {args_preview}\n"
             f"  code:    {call.code}\n"
             f"  expires: {expires}\n"
-            f"  respond: heldcall approve {call.code} | heldcall deny {call.code}\n"
+            f"  respond: heldcall --store PATH approve {call.code}\n"
+            f"       or: heldcall --store PATH deny {call.code}\n"
         )
         out.write(block)
         out.flush()
@@ -89,21 +90,21 @@ class WebhookNotifier:
             "expires_at": call.expires_at,
             "text": (
                 f"Tool '{call.tool}' held for human approval (code={call.code}). "
-                f"Approve: heldcall approve {call.code} | Deny: heldcall deny {call.code}"
+                f"Approve: heldcall --store PATH approve {call.code} | "
+                f"Deny: heldcall --store PATH deny {call.code}"
             ),
         }
-        body = json.dumps(payload, default=str).encode("utf-8")
         req_headers = dict(self._headers)
         if not any(k.lower() == "content-type" for k in req_headers):
             req_headers["Content-Type"] = "application/json"
 
-        request = urllib.request.Request(
-            self._url,
-            data=body,
-            headers=req_headers,
-            method="POST",
-        )
         try:
+            request = urllib.request.Request(
+                self._url,
+                data=json.dumps(payload, default=str).encode("utf-8"),
+                headers=req_headers,
+                method="POST",
+            )
             if self._opener is not None:
                 response = self._opener(request, self._timeout)
             else:

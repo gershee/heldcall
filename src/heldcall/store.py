@@ -9,16 +9,33 @@ import tempfile
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
-from heldcall.models import HeldCall, Status
+from heldcall.models import HeldCall, Status, snapshot
 
 logger = logging.getLogger(__name__)
 
 
+def _decode(raw: bytes, code: str) -> HeldCall:
+    """Parse one stored record, raising if it is damaged or belongs to another code."""
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("Expected JSON object")
+    call = HeldCall.from_dict(data)
+    if call.code != code:
+        raise ValueError(f"Record is for code {call.code!r}")
+    return call
+
+
 class Store(Protocol):
-    """Persistence interface for ``HeldCall`` records."""
+    """Persistence interface for ``HeldCall`` records.
+
+    A store may also have ``put_new(call) -> bool``: save a new record only if its code
+    is unused, in one atomic step, and return whether it did. Without it, two
+    processes that pick the same code at the same moment overwrite each other.
+    """
 
     def put(self, call: HeldCall) -> None: ...
 
@@ -37,6 +54,10 @@ class Store(Protocol):
         ...
 
 
+def _detached(call: HeldCall) -> HeldCall:
+    return replace(call, args=snapshot(call.args))
+
+
 class MemoryStore:
     """Thread-safe in-memory store."""
 
@@ -46,11 +67,19 @@ class MemoryStore:
 
     def put(self, call: HeldCall) -> None:
         with self._lock:
-            self._items[call.code] = call
+            self._items[call.code] = _detached(call)
+
+    def put_new(self, call: HeldCall) -> bool:
+        with self._lock:
+            if call.code in self._items:
+                return False
+            self._items[call.code] = _detached(call)
+            return True
 
     def get(self, code: str) -> HeldCall | None:
         with self._lock:
-            return self._items.get(code)
+            call = self._items.get(code)
+        return None if call is None else _detached(call)
 
     def list(self, status: Status | None = None) -> list[HeldCall]:
         with self._lock:
@@ -58,7 +87,7 @@ class MemoryStore:
         if status is not None:
             items = [item for item in items if item.status == status]
         items.sort(key=lambda item: (item.created_at, item.code))
-        return items
+        return [_detached(item) for item in items]
 
     def exists(self, code: str) -> bool:
         with self._lock:
@@ -69,7 +98,7 @@ class MemoryStore:
             current = self._items.get(call.code)
             if current is None or current.status != expected:
                 return False
-            self._items[call.code] = call
+            self._items[call.code] = _detached(call)
             return True
 
 
@@ -143,14 +172,10 @@ class JsonDirStore:
 
     def _read_file(self, path: Path) -> HeldCall | None:
         try:
-            raw = path.read_text(encoding="utf-8")
-            data = json.loads(raw)
-            if not isinstance(data, dict):
-                raise TypeError("Expected JSON object")
-            return HeldCall.from_dict(data)
+            return _decode(path.read_bytes(), path.stem)
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        except Exception as exc:
             logger.warning("Skipping unreadable or corrupt file %s: %s", path, exc)
             return None
 
@@ -161,6 +186,17 @@ class JsonDirStore:
         payload = json.dumps(call.to_dict(), indent=2, sort_keys=True)
         with self._lock, self._file_lock():
             self._write_atomic(target, call.code, payload)
+
+    def put_new(self, call: HeldCall) -> bool:
+        target = self._path_for(call.code)
+        if target is None:
+            raise ValueError(f"Invalid code for file store: {call.code!r}")
+        payload = json.dumps(call.to_dict(), indent=2, sort_keys=True)
+        with self._lock, self._file_lock():
+            if target.exists():
+                return False
+            self._write_atomic(target, call.code, payload)
+            return True
 
     def transition(self, call: HeldCall, expected: Status) -> bool:
         target = self._path_for(call.code)
@@ -212,6 +248,7 @@ class SqliteStore:
         if self._is_memory:
             self._path = ":memory:"
             self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._mem_conn.text_factory = bytes
         else:
             file_path = Path(path)
             file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -243,7 +280,10 @@ class SqliteStore:
             return
 
         conn = sqlite3.connect(self._path, timeout=30.0)
+        conn.text_factory = bytes  # decoded per row, so one damaged row can't fail a whole query
         try:
+            # The default can lose the last commit in a power cut, which would undo a claim.
+            conn.execute("PRAGMA synchronous = EXTRA")
             with conn:
                 yield conn
         finally:
@@ -271,13 +311,23 @@ class SqliteStore:
                 (call.code, call.status.value, call.created_at, payload),
             )
 
+    def put_new(self, call: HeldCall) -> bool:
+        payload = json.dumps(call.to_dict(), sort_keys=True)
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO held_calls (code, status, created_at, data)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(code) DO NOTHING
+                """,
+                (call.code, call.status.value, call.created_at, payload),
+            )
+        return cursor.rowcount == 1
+
     def _decode(self, raw: object, code: str) -> HeldCall | None:
         try:
-            data = json.loads(str(raw))
-            if not isinstance(data, dict):
-                raise TypeError("Expected JSON object")
-            return HeldCall.from_dict(data)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            return _decode(raw if isinstance(raw, bytes) else str(raw).encode(), code)
+        except Exception as exc:
             logger.warning("Skipping corrupt row %s in %s: %s", code, self._path, exc)
             return None
 
@@ -321,7 +371,8 @@ class SqliteStore:
                 ).fetchall()
         results: list[HeldCall] = []
         for row_code, raw_data in rows:
-            call = self._decode(raw_data, str(row_code))
+            code = row_code if isinstance(row_code, bytes) else str(row_code).encode()
+            call = self._decode(raw_data, code.decode("utf-8", "backslashreplace"))
             if call is not None:
                 results.append(call)
         return results
