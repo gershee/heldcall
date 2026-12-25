@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+Found by trying to break 0.2.0 with crashes, full disks, damaged records and many processes at once.
+
+### Could run a call twice, or run the wrong one
+
+- `SqliteStore` could lose its last write in a power cut, so a call that had just started could go back to `approved`. It now uses `PRAGMA synchronous = EXTRA`.
+- Two processes that picked the same code at the same moment overwrote each other's call, and approving one ran the other. The built-in stores now have `put_new()`, which refuses a code that is taken. Custom stores can add it too; it's optional. If you subclass a built-in store and override `put()`, override `put_new()` as well, because new calls now go through it.
+- With `MemoryStore`, changing a nested dict or list in the arguments after the call was held changed what ran.
+
+### Also fixed
+
+- If a call's record was deleted or became unreadable while the tool ran, `approve()` said the call was still pending. It now returns the result and says it wasn't saved. `undo()` does the same.
+- One damaged record (bad UTF-8, very deep nesting, a huge number or a NaN time) stopped the whole queue. It is now skipped, and so is a record that carries another call's code.
+- A tool that changed its own arguments also changed the copy that undo receives.
+- A call could still run if it expired during a slow fingerprint check.
+- A call held with a fingerprint ran unchecked if the approving process had registered the tool without one. It is now `STALE`.
+- A result, error or argument that couldn't be turned into text made the OpenAI and Anthropic helpers raise, losing the messages of tools that had already run.
+- The approve and deny commands in notifications left out `--store`, so they didn't work when pasted.
+- With `ttl=float("inf")`, the terminal notification and `heldcall list` failed.
+- A fingerprint error that couldn't be printed made `approve()` raise instead of marking the call `STALE`.
+- `WebhookNotifier` raised on a malformed URL instead of setting `last_error`.
+
 ## 0.2.0
 
 Fixes a bug that could run an approved call more than once.
