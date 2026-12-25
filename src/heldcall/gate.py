@@ -11,13 +11,15 @@ from typing import Any, TypeVar
 from heldcall.codes import new_code, normalize_code
 from heldcall.errors import UnknownCode, UnknownTool
 from heldcall.fingerprint import fingerprint
-from heldcall.models import HeldCall, Outcome, Resolution, Status
+from heldcall.models import HeldCall, Outcome, Resolution, Status, snapshot
 from heldcall.notify import Notifier
 from heldcall.store import MemoryStore, Store
 
 logger = logging.getLogger(__name__)
 
 _F = TypeVar("_F", bound=Callable[..., Any])
+
+_LOST = "not saved, the record is missing, unreadable or was changed meanwhile"
 
 
 def _describe(exc: BaseException) -> str:
@@ -55,7 +57,7 @@ class Gate:
             )
         self._store: Store = store if store is not None else MemoryStore()
         self._notifier = notifier
-        self._ttl = ttl
+        self._ttl = None if ttl == float("inf") else ttl
         self._clock = clock
         self._code_length = code_length
         self._tools: dict[str, _ToolSpec] = {}
@@ -129,6 +131,35 @@ class Gate:
             raise UnknownCode(f"Unknown code: {code}")
         return call
 
+    def _save_new(self, record: HeldCall) -> HeldCall:
+        """Store ``record`` under a new code, returning it with that code."""
+        put_new: Callable[[HeldCall], bool] | None = getattr(self._store, "put_new", None)
+        for _ in range(100):
+            code = new_code(length=self._code_length, exists=self._store.exists)
+            record = replace(record, code=code)
+            if put_new is None:
+                self._store.put(record)
+                return record
+            if put_new(record):
+                return record
+        raise RuntimeError("The store refused 100 new codes in a row")
+
+    def _expire(self, call: HeldCall, decided_at: float) -> Resolution:
+        expired_call = replace(
+            call,
+            status=Status.EXPIRED,
+            reason="expired",
+            decided_at=decided_at,
+        )
+        if not self._store.transition(expired_call, call.status):
+            return self._conflict(call)
+        return Resolution(
+            status=Status.EXPIRED,
+            code=call.code,
+            reason="expired",
+            _ok=False,
+        )
+
     def _save_outcome(self, call: HeldCall, expected: Status) -> tuple[bool, str | None]:
         """Record what a handler did, returning ``(saved, error)`` instead of raising.
 
@@ -172,23 +203,19 @@ class Gate:
         if spec is None:
             raise UnknownTool(f"Unknown tool: {name}")
 
-        call_args = dict(args) if args is not None else {}
+        raw_args = dict(args) if args is not None else {}
+        call_args = snapshot(raw_args)
         call_meta = dict(meta) if meta is not None else {}
-        should_hold = spec.hold(dict(call_args)) if callable(spec.hold) else bool(spec.hold)
+        should_hold = spec.hold(snapshot(call_args)) if callable(spec.hold) else bool(spec.hold)
 
         if not should_hold:
-            result = spec.fn(**call_args)
+            result = spec.fn(**raw_args)
             if spec.undo is None:
                 return Outcome(held=False, result=result, call=None)
             with self._lock:
                 now = self._clock()
-                try:
-                    code = new_code(length=self._code_length, exists=self._store.exists)
-                except Exception as exc:
-                    logger.warning("Failed to store executed call for tool %s: %s", name, exc)
-                    return Outcome(held=False, result=result, call=None)
                 record = HeldCall(
-                    code=code,
+                    code="",
                     tool=name,
                     args=call_args,
                     fingerprint=None,
@@ -202,12 +229,12 @@ class Gate:
                     meta=call_meta,
                 )
                 try:
-                    self._store.put(record)
+                    record = self._save_new(record)
                 except Exception as exc:
                     reason = f"result not stored: {_describe(exc)}"
                     record = replace(record, result=None, undoable=False, reason=reason)
                     try:
-                        self._store.put(record)
+                        record = self._save_new(record)
                     except Exception as exc2:
                         logger.warning(
                             "Failed to store executed call for tool %s: %s",
@@ -218,14 +245,15 @@ class Gate:
             return Outcome(held=False, result=result, call=record)
 
         fp = (
-            fingerprint(spec.fingerprint(dict(call_args))) if spec.fingerprint is not None else None
+            fingerprint(spec.fingerprint(snapshot(call_args)))
+            if spec.fingerprint is not None
+            else None
         )
         with self._lock:
             now = self._clock()
             expires_at = (now + self._ttl) if self._ttl is not None else None
-            code = new_code(length=self._code_length, exists=self._store.exists)
             record = HeldCall(
-                code=code,
+                code="",
                 tool=name,
                 args=call_args,
                 fingerprint=fp,
@@ -235,7 +263,7 @@ class Gate:
                 undoable=spec.undo is not None,
                 meta=call_meta,
             )
-            self._store.put(record)
+            record = self._save_new(record)
 
         if self._notifier is not None:
             try:
@@ -260,30 +288,19 @@ class Gate:
             now = self._clock()
             decided_at = call.decided_at if call.decided_at is not None else now
             if call.is_expired(now):
-                expired_call = replace(
-                    call,
-                    status=Status.EXPIRED,
-                    reason="expired",
-                    decided_at=decided_at,
-                )
-                if not self._store.transition(expired_call, call.status):
-                    return self._conflict(call)
-                return Resolution(
-                    status=Status.EXPIRED,
-                    code=call.code,
-                    reason="expired",
-                    _ok=False,
-                )
+                return self._expire(call, decided_at)
 
             spec = self._tools.get(call.tool)
             if spec is None:
                 raise UnknownTool(f"Unknown tool: {call.tool}")
 
-            if not force and spec.fingerprint is not None:
+            if not force and (spec.fingerprint is not None or call.fingerprint is not None):
                 try:
-                    current_fp = fingerprint(spec.fingerprint(dict(call.args)))
+                    if spec.fingerprint is None:
+                        raise LookupError(f"no fingerprint function registered for {call.tool}")
+                    current_fp = fingerprint(spec.fingerprint(snapshot(call.args)))
                 except Exception as exc:
-                    reason = f"fingerprint check failed: {type(exc).__name__}: {exc}"
+                    reason = f"fingerprint check failed: {_describe(exc)}"
                     stale_call = replace(
                         call,
                         status=Status.STALE,
@@ -315,16 +332,20 @@ class Gate:
                         _ok=False,
                     )
 
+                if call.is_expired(self._clock()):  # the check itself can be slow
+                    return self._expire(call, decided_at)
+
             executing_call = replace(
                 call,
                 status=Status.EXECUTING,
                 decided_at=decided_at,
             )
+            run_args = snapshot(call.args)
             if not self._store.transition(executing_call, call.status):
                 return self._conflict(call)
 
             try:
-                result = spec.fn(**call.args)
+                result = spec.fn(**run_args)
             except Exception as exc:
                 reason = _describe(exc)
                 failed_call = replace(
@@ -337,7 +358,7 @@ class Gate:
                 if error is not None:
                     reason = f"{reason} (not saved, the store still says executing: {error})"
                 elif not saved:
-                    return self._conflict(call)
+                    reason = f"{reason} ({_LOST})"
                 return Resolution(
                     status=Status.FAILED,
                     code=call.code,
@@ -366,7 +387,7 @@ class Gate:
                 if error is not None:
                     stored_reason = f"ran, but the store still says executing: {error}"
             if not saved and error is None:
-                return self._conflict(call)
+                stored_reason = f"ran, but {_LOST}"
             return Resolution(
                 status=Status.EXECUTED,
                 code=call.code,
@@ -389,20 +410,7 @@ class Gate:
 
             now = self._clock()
             if call.is_expired(now):
-                expired_call = replace(
-                    call,
-                    status=Status.EXPIRED,
-                    reason="expired",
-                    decided_at=now,
-                )
-                if not self._store.transition(expired_call, call.status):
-                    return self._conflict(call)
-                return Resolution(
-                    status=Status.EXPIRED,
-                    code=call.code,
-                    reason="expired",
-                    _ok=False,
-                )
+                return self._expire(call, now)
 
             stored_reason = reason if reason else None
             denied_call = replace(
@@ -434,20 +442,7 @@ class Gate:
 
             now = self._clock()
             if call.is_expired(now):
-                expired_call = replace(
-                    call,
-                    status=Status.EXPIRED,
-                    reason="expired",
-                    decided_at=now,
-                )
-                if not self._store.transition(expired_call, Status.PENDING):
-                    return self._conflict(call)
-                return Resolution(
-                    status=Status.EXPIRED,
-                    code=call.code,
-                    reason="expired",
-                    _ok=False,
-                )
+                return self._expire(call, now)
 
             approved_call = replace(
                 call,
@@ -551,12 +546,14 @@ class Gate:
                 return self._conflict(call)
 
             try:
-                spec.undo(dict(call.args), call.result)
+                spec.undo(snapshot(call.args), call.result)
             except Exception as exc:
                 reason = _describe(exc)
-                _, error = self._save_outcome(call, Status.UNDOING)
+                saved, error = self._save_outcome(call, Status.UNDOING)
                 if error is not None:
                     reason = f"{reason} (not saved, the store still says undoing: {error})"
+                elif not saved:
+                    reason = f"{reason} ({_LOST})"
                 return Resolution(
                     status=Status.EXECUTED,
                     code=call.code,
@@ -570,12 +567,15 @@ class Gate:
                 undone_at=self._clock(),
             )
             saved, error = self._save_outcome(undone_call, Status.UNDOING)
-            if not saved and error is None:
-                return self._conflict(call)
+            undo_reason: str | None = None
+            if error is not None:
+                undo_reason = f"undone, but the store still says undoing: {error}"
+            elif not saved:
+                undo_reason = f"undone, but {_LOST}"
             return Resolution(
                 status=Status.UNDONE,
                 code=call.code,
-                reason=f"undone, but the store still says undoing: {error}" if error else None,
+                reason=undo_reason,
                 _ok=True,
             )
 

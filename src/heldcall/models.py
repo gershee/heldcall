@@ -1,10 +1,27 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+
+def snapshot(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy ``args`` with its nested plain dicts and lists; other objects stay as they are."""
+
+    def copy(value: Any) -> Any:
+        if type(value) is dict:
+            return {key: copy(item) for key, item in value.items()}
+        if type(value) is list:
+            return [copy(item) for item in value]
+        return value
+
+    try:
+        return {key: copy(item) for key, item in args.items()}
+    except RecursionError:
+        return dict(args)
 
 
 class Status(str, Enum):
@@ -74,9 +91,15 @@ class HeldCall:
         if not isinstance(raw_meta, Mapping):
             raise TypeError("HeldCall.meta must be a mapping")
 
+        def _float(val: Any) -> float:
+            number = float(val)
+            if math.isnan(number):
+                raise ValueError("a time in this record is not a number")
+            return number
+
         def _opt_float(key: str) -> float | None:
             val = data.get(key)
-            return None if val is None else float(val)
+            return None if val is None else _float(val)
 
         def _opt_str(key: str) -> str | None:
             val = data.get(key)
@@ -87,7 +110,7 @@ class HeldCall:
             tool=str(data["tool"]),
             args=dict(raw_args),
             fingerprint=_opt_str("fingerprint"),
-            created_at=float(data["created_at"]),
+            created_at=_float(data["created_at"]),
             expires_at=_opt_float("expires_at"),
             status=Status(data["status"]),
             reason=_opt_str("reason"),
@@ -116,7 +139,14 @@ class Outcome:
             return f"Held for human approval; code={code}. Do not retry."
         if isinstance(self.result, str):
             return self.result
-        return json.dumps(self.result, default=str)
+        try:
+            return json.dumps(self.result, default=str)
+        except Exception:
+            pass
+        try:
+            return str(self.result)
+        except Exception:
+            return f"<{type(self.result).__name__}>"
 
 
 @dataclass(frozen=True)

@@ -24,6 +24,11 @@ class FlakyStore(MemoryStore):
             raise sqlite3.OperationalError("database or disk is full")
         super().put(call)
 
+    def put_new(self, call: HeldCall) -> bool:
+        if self.full:
+            raise sqlite3.OperationalError("database or disk is full")
+        return super().put_new(call)
+
     def transition(self, call: HeldCall, expected: Status) -> bool:
         if self.full:
             raise sqlite3.OperationalError("database or disk is full")
