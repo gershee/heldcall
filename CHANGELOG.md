@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 Found by trying to break 0.2.0 with crashes, full disks, damaged records and many processes at once.
 
